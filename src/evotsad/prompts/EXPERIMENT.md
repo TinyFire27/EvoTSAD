@@ -49,6 +49,7 @@ The experiment tools automatically manage task artifacts, including those from e
 ├── baselines.json               # Default-parameter baseline scores and any errors, written by task_init
 ├── profile.json                 # Training-series profile created and updated by the agent
 ├── history.jsonl                # Rationale, metrics, and artifact paths for each successful trial
+├── result.json                  # Created by finish_task on successful delivery
 └── experiments/                 # Per-trial directories
     └── exp-001/                 # Automatically assigned, unique trial ID
         ├── spec.json            # Configuration used to run this trial
@@ -62,4 +63,8 @@ The returned `experiment_dir` is the trial directory itself. Use `get_history()`
 
 ## Stop and Deliver
 
-Stop when you have used the trial budget, reached the target agreed with the user, or received a request to stop. Select the trial with the best primary metric among all evaluated candidates. Report its ID and score from `best_experiment`, link its configuration at `best_experiment.spec_path` and its trained model at `<best_experiment.experiment_dir>/model.zip`, and briefly explain your selection.
+Stop running trials when the budget is exhausted, the agreed target is met, or the user asks you to stop. If there is no successful trial at that point, explain the outcome to the user.
+
+Once at least one trial has succeeded and you are ready to deliver, review the history and call `finish_task(reflection)`. Summarize what would help a future agent working on a similar series. Cite the trials behind each finding, the conditions where it held, and any uncertainty that matters.
+
+After the tool succeeds, report the delivered `result.experiment_id` and its primary metric. Link the configuration at `result.spec_path`, the trained pipeline at `result.model_path`, and the saved reflection at `result_path`.

@@ -18,6 +18,7 @@ The built-in toolkit provides detectors and preprocessors and handles pipeline t
 - `get_history()` returns all successful trials in `trial_history`, in recorded order. The field is `[]` before the first successful trial.
 - `get_experiment(experiment_id)` returns the matching history entry in `experiment`. Use its exact ID, such as `exp-002`, to inspect its spec, rationale, metrics, and artifact paths.
 - `get_best_experiment()` returns the full history entry with the highest primary metric in `best_experiment`. Ties select the earliest recorded trial. The field is `null` before the first successful trial.
+- `finish_task(reflection)` delivers the best successful trial and closes the task to further trials. Supply a nonempty reflection on what a future agent could learn from this task. The tool returns `result_path` and the saved `result`. Retrying returns the original delivery.
 
 ## How to Specify a `pipeline`
 

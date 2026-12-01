@@ -116,6 +116,10 @@ GET_BEST_EXPERIMENT_TOOL = function_tool(
     "get_best_experiment",
     "Return the active task's highest-scoring record in best_experiment. The field is null before the first successful trial.",
 )
+FINISH_TASK_TOOL = function_tool(
+    "finish_task", "Deliver the best successful trial and save the task reflection to result.json.",
+    reflection="What would help a future agent on a similar task? Cite relevant trials and conditions.",
+)
 
 
 @dataclass
@@ -139,6 +143,7 @@ class TaskState:
         self.baselines_path = self.task_dir / "baselines.json"
         self.profile_path = self.task_dir / "profile.json"
         self.history_path = self.task_dir / "history.jsonl"
+        self.result_path = self.task_dir / "result.json"
         self.experiments_dir = self.task_dir / "experiments"
 
         self.task = json.loads(self.task_path.read_text(encoding="utf-8"))
@@ -192,6 +197,8 @@ class TaskState:
         """Reserve an experiment directory and clean it up if the trial is unrecorded."""
         with self.history_path.open("a+", encoding="utf-8") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
+            if self.result_path.exists():
+                raise ValueError("Task is already finished. See result.json for the delivery.")
             history = self._read_history(stream)
             trial_number = len(history) + 1
             max_trials = self.task["max_trials"]
@@ -244,6 +251,37 @@ class TaskState:
         trial.recorded = True
         return record
 
+    def finish(self, reflection: str) -> dict[str, Any]:
+        """Deliver the best recorded trial and the agent's reflection."""
+        if self.result_path.exists():
+            return json.loads(self.result_path.read_text(encoding="utf-8"))
+        if not isinstance(reflection, str) or not reflection.strip():
+            raise ValueError("reflection must be a non-empty string.")
+
+        best = self.best_experiment
+        if best is None:
+            raise ValueError("At least one successful trial is required to finish the task.")
+        spec_path = Path(best["spec_path"])
+        model_path = Path(best["experiment_dir"]) / "model.zip"
+        for path in (spec_path, model_path):
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing delivery artifact: {path}")
+
+        result = {
+            "experiment_id": best["experiment_id"],
+            "primary_metric": self.primary_metric,
+            "metrics": best["metrics"],
+            "spec_path": str(spec_path),
+            "model_path": str(model_path),
+            "reflection": reflection.strip(),
+        }
+        content = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+        with TemporaryDirectory(dir=self.task_dir) as directory:
+            pending = Path(directory) / "result.json"
+            pending.write_text(content + "\n", encoding="utf-8")
+            pending.replace(self.result_path)
+        return result
+
     def get_experiment(self, experiment_id: str) -> dict[str, Any]:
         """Return the latest recorded state of one experiment."""
         for event in reversed(self.history):
@@ -267,7 +305,7 @@ class ExperimentToolExecutor(ToolExecutor):
         self.task_state: TaskState | None = None  # 一个实验执行器必须绑定一个 task_state
         self.schemas = [
             *self.schemas, TASK_INIT_TOOL, LIST_COMPONENTS_TOOL, RUN_TRIAL_TOOL,
-            GET_HISTORY_TOOL, GET_EXPERIMENT_TOOL, GET_BEST_EXPERIMENT_TOOL,
+            GET_HISTORY_TOOL, GET_EXPERIMENT_TOOL, GET_BEST_EXPERIMENT_TOOL, FINISH_TASK_TOOL,
         ]
         self._handlers["task_init"] = self.task_init
         self._handlers["list_components"] = self.list_components
@@ -275,6 +313,7 @@ class ExperimentToolExecutor(ToolExecutor):
         self._handlers["get_history"] = self.get_history
         self._handlers["get_experiment"] = self.get_experiment
         self._handlers["get_best_experiment"] = self.get_best_experiment
+        self._handlers["finish_task"] = self.finish_task
 
     def task_init(
         self,
@@ -465,6 +504,13 @@ class ExperimentToolExecutor(ToolExecutor):
             "status": "Retrieved the best experiment." if best is not None else "No successful trials yet.",
             "best_experiment": best,
         }
+
+    def finish_task(self, *, reflection: str) -> dict[str, Any]:
+        state = self.task_state
+        if state is None:
+            raise ValueError("No active task.")
+        result = state.finish(reflection)
+        return {"status": "finished", "result_path": str(state.result_path), "result": result}
 
     def _libraryts(self, *args: str) -> dict | list:
         result = run_bash(
