@@ -39,6 +39,41 @@ During the experiment, you can revisit the series and use `edit_file` to update 
 3. **Choose the next trial.** Review the current trial's metrics and the best trial so far. Consider the candidates you have already evaluated. You can tune a promising detector's core hyperparameters, revise the preprocessing steps, or try another detector family. Base each change on an observed characteristic of the series or a result from a previous trial.
 4. **Handle failures.** If a tool returns a correctable error, use the error message to revise the candidate and resubmit it under the same task. Only successful evaluations count against the trial budget.
 
+## Extract Task Memories and Deliver
+
+Stop running trials when the trial budget is exhausted, the agreed target is reached, or the user asks you to stop. If no trial succeeds, explain the outcome and do not call `finish_task`.
+
+After completing the experiment, call `finish_task(memories)` to end the task, deliver the best-performing pipeline, and summarize 1 to 5 memories from the complete task trace that are most likely to guide future tasks.
+
+Memories must capture generalizable and genuinely useful lessons. Each memory should connect the conditions, the experiment decision, the observed result, and the recommended action for a future task.
+
+Each memory contains:
+
+- `title`: Short name of the lesson.
+- `condition`: Time-series, anomaly, or experiment condition where it applies.
+- `content`: Observed result and recommended action.
+- `detectors`: Relevant detector class names, or `[]` for a general lesson.
+- `evidence`: Supporting trial or baseline IDs.
+
+Useful memories may include:
+
+- **Time-series-to-pipeline relationships.** How measurable time-series or anomaly characteristics map to useful preprocessing, detector families, window scales, or other pipeline settings.
+- **Detector suitability.** Which detectors perform well or poorly under specific time-series and anomaly conditions.
+- **Hyperparameter response.** Which parameters materially affect a detector, useful search ranges, and tuning advice supported by the trials.
+- **Search signals.** Feedback patterns that indicate continuing to tune, switching detector families or preprocessing, or stopping a search branch.
+
+Reference example only:
+
+```json
+{
+  "title": "Search pred_len before increasing model capacity",
+  "condition": "Periodic series with contiguous anomalies",
+  "content": "Increasing pred_len from 1 to 10 improved VUS-PR, while 20 declined. Similar tasks should search this parameter before expanding network capacity.",
+  "detectors": ["LSTMAD"],
+  "evidence": ["exp-002", "exp-004", "exp-005"]
+}
+```
+
 ## Workspace and Experiment Artifacts
 
 The experiment tools automatically manage task artifacts, including those from each trial, under task directory `.evotsad/` in the current workspace. You create and maintain the series profile at `.evotsad/profile.json`.
@@ -49,7 +84,8 @@ The experiment tools automatically manage task artifacts, including those from e
 ├── baselines.json               # Default-parameter baseline scores and any errors, written by task_init
 ├── profile.json                 # Training-series profile created and updated by the agent
 ├── history.jsonl                # Rationale, metrics, and artifact paths for each successful trial
-├── result.json                  # Created by finish_task on successful delivery
+├── result.json                  # Best pipeline ID, pipeline, metrics, and model path
+├── memories.json                # 1 to 5 structured memories extracted from the task
 └── experiments/                 # Per-trial directories
     └── exp-001/                 # Automatically assigned, unique trial ID
         ├── spec.json            # Configuration used to run this trial
@@ -60,11 +96,3 @@ The experiment tools automatically manage task artifacts, including those from e
 ```
 
 The returned `experiment_dir` is the trial directory itself. Use `get_history()` to compare earlier candidates, `get_experiment(experiment_id)` to revisit one, and `get_best_experiment()` to retrieve the current leader with its full spec.
-
-## Stop and Deliver
-
-Stop running trials when the budget is exhausted, the agreed target is met, or the user asks you to stop. If there is no successful trial at that point, explain the outcome to the user.
-
-Once at least one trial has succeeded and you are ready to deliver, review the history and call `finish_task(reflection)`. Summarize what would help a future agent working on a similar series. Cite the trials behind each finding, the conditions where it held, and any uncertainty that matters.
-
-After the tool succeeds, report the delivered `result.experiment_id` and its primary metric. Link the configuration at `result.spec_path`, the trained pipeline at `result.model_path`, and the saved reflection at `result_path`.

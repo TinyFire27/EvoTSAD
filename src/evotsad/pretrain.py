@@ -20,10 +20,7 @@ TASK_MESSAGE = """Develop an anomaly detection pipeline for the series in curren
 {settings}
 
 Follow the experiment protocol and tool instructions to complete the task autonomously.
-Aim for the best pipeline performance within the trial budget. Use early trials to
-compare detector families suited to the series, including promising candidates
-outside the default baselines. Let those results guide fine-tuning and avoid
-rerunning equivalent configurations. Call finish_task to deliver the best pipeline.
+Aim for the best pipeline performance within the trial budget. 
 """
 
 
@@ -86,13 +83,8 @@ def run_task(
 
     # 交付检查
     result = json.loads(result_path.read_text(encoding="utf-8"))
-    metric = result["primary_metric"]
+    metric = primary_metric
     score = result["metrics"][metric]
-    if not result["reflection"].strip():
-        raise ValueError("The delivery in result.json has an empty reflection.")
-    for key in ("spec_path", "model_path"):
-        if not Path(result[key]).is_file():
-            raise FileNotFoundError(f"Missing delivery artifact: {result[key]}")
     return status, f"{result['experiment_id']}  {metric}={score}"
 
 

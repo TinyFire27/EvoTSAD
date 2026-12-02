@@ -116,10 +116,55 @@ GET_BEST_EXPERIMENT_TOOL = function_tool(
     "get_best_experiment",
     "Return the active task's highest-scoring record in best_experiment. The field is null before the first successful trial.",
 )
-FINISH_TASK_TOOL = function_tool(
-    "finish_task", "Deliver the best successful trial and save the task reflection to result.json.",
-    reflection="What would help a future agent on a similar task? Cite relevant trials and conditions.",
-)
+FINISH_TASK_TOOL = {
+    "type": "function",
+    "name": "finish_task",
+    "description": "Deliver the best successful trial and save 1 to 5 structured memories from the task.",
+    "strict": False,
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "memories": {
+                "type": "array",
+                "description": "Structured lessons extracted from this task. Include 1 to 5 useful memories.",
+                "minItems": 1,
+                "maxItems": 5,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "Short title for the lesson.",
+                        },
+                        "condition": {
+                            "type": "string",
+                            "description": "Time-series, anomaly, or experiment condition where the lesson applies.",
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Concrete strategy, finding, or pitfall, with its rationale.",
+                        },
+                        "detectors": {
+                            "type": "array",
+                            "description": "The concrete detector classes this lesson concerns, or an empty array for a general lesson.",
+                            "items": {"type": "string"},
+                        },
+                        "evidence": {
+                            "type": "array",
+                            "description": "Trial or baseline IDs supporting the lesson, such as exp-003.",
+                            "minItems": 1,
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["title", "condition", "content", "detectors", "evidence"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["memories"],
+        "additionalProperties": False,
+    },
+}
 
 
 @dataclass
@@ -144,6 +189,7 @@ class TaskState:
         self.profile_path = self.task_dir / "profile.json"
         self.history_path = self.task_dir / "history.jsonl"
         self.result_path = self.task_dir / "result.json"
+        self.memories_path = self.task_dir / "memories.json"
         self.experiments_dir = self.task_dir / "experiments"
 
         self.task = json.loads(self.task_path.read_text(encoding="utf-8"))
@@ -251,12 +297,37 @@ class TaskState:
         trial.recorded = True
         return record
 
-    def finish(self, reflection: str) -> dict[str, Any]:
-        """Deliver the best recorded trial and the agent's reflection."""
+    def finish(self, memories: list[dict[str, Any]]) -> dict[str, Any]:
+        """Deliver the best recorded trial and save its structured memories."""
         if self.result_path.exists():
             return json.loads(self.result_path.read_text(encoding="utf-8"))
-        if not isinstance(reflection, str) or not reflection.strip():
-            raise ValueError("reflection must be a non-empty string.")
+        if not isinstance(memories, list) or not 1 <= len(memories) <= 5:
+            raise ValueError("memories must contain between 1 and 5 items.")
+
+        memory_fields = {"title", "condition", "content", "detectors", "evidence"}
+        for index, memory in enumerate(memories, start=1):
+            if not isinstance(memory, dict) or set(memory) != memory_fields:
+                raise ValueError(
+                    f"Memory {index} must contain exactly title, condition, content, detectors, and evidence."
+                )
+            for field_name in ("title", "condition", "content"):
+                value = memory[field_name]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Memory {index} requires a non-empty {field_name}.")
+
+            detectors = memory["detectors"]
+            if (
+                not isinstance(detectors, list)
+                or any(not isinstance(item, str) or not item.strip() for item in detectors)
+            ):
+                raise ValueError(f"Memory {index} detectors must be a list of non-empty strings.")
+            evidence = memory["evidence"]
+            if (
+                not isinstance(evidence, list)
+                or not evidence
+                or any(not isinstance(item, str) or not item.strip() for item in evidence)
+            ):
+                raise ValueError(f"Memory {index} evidence must contain non-empty strings.")
 
         best = self.best_experiment
         if best is None:
@@ -269,17 +340,19 @@ class TaskState:
 
         result = {
             "experiment_id": best["experiment_id"],
-            "primary_metric": self.primary_metric,
+            "pipeline": best["spec"]["estimator"],
             "metrics": best["metrics"],
-            "spec_path": str(spec_path),
             "model_path": str(model_path),
-            "reflection": reflection.strip(),
         }
-        content = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+        result_content = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+        memories_content = json.dumps(memories, ensure_ascii=False, indent=2, allow_nan=False)
         with TemporaryDirectory(dir=self.task_dir) as directory:
-            pending = Path(directory) / "result.json"
-            pending.write_text(content + "\n", encoding="utf-8")
-            pending.replace(self.result_path)
+            pending_memories = Path(directory) / "memories.json"
+            pending_result = Path(directory) / "result.json"
+            pending_memories.write_text(memories_content + "\n", encoding="utf-8")
+            pending_result.write_text(result_content + "\n", encoding="utf-8")
+            pending_memories.replace(self.memories_path)
+            pending_result.replace(self.result_path)
         return result
 
     def get_experiment(self, experiment_id: str) -> dict[str, Any]:
@@ -505,12 +578,17 @@ class ExperimentToolExecutor(ToolExecutor):
             "best_experiment": best,
         }
 
-    def finish_task(self, *, reflection: str) -> dict[str, Any]:
+    def finish_task(self, *, memories: list[dict[str, Any]]) -> dict[str, Any]:
         state = self.task_state
         if state is None:
             raise ValueError("No active task.")
-        result = state.finish(reflection)
-        return {"status": "finished", "result_path": str(state.result_path), "result": result}
+        result = state.finish(memories)
+        return {
+            "status": "finished",
+            "result_path": str(state.result_path),
+            "memories_path": str(state.memories_path),
+            "result": result,
+        }
 
     def _libraryts(self, *args: str) -> dict | list:
         result = run_bash(
