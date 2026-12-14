@@ -11,7 +11,7 @@ from .models import ResponseModel
 from .models.router import resolve_model_config
 from .runtime import SessionStore
 from .runtime.bootstrap import build_instructions
-from .tools.experiments import ExperimentToolExecutor
+from .tools.experiments import DEFAULT_EXPLORATION_RATIO, ExperimentToolExecutor
 
 AGENT_DIR = Path(__file__).resolve().parents[2] / ".agent"
 
@@ -19,8 +19,7 @@ TASK_MESSAGE = """Develop an anomaly detection pipeline for the series in curren
 
 {settings}
 
-Follow the experiment protocol and tool instructions to complete the task autonomously.
-Aim for the best pipeline performance within the trial budget. 
+Follow the experiment protocol and tool instructions to complete the task autonomously. Aim for the best pipeline performance within the trial budget. 
 """
 
 
@@ -29,6 +28,7 @@ def run_task(
     *,
     max_trials: int,
     primary_metric: str,
+    exploration_ratio: float = DEFAULT_EXPLORATION_RATIO,
     model: str | None = None,
 ) -> tuple[str, str]:
     """Run one task or read its existing delivery. Return its status and score summary."""
@@ -68,7 +68,7 @@ def run_task(
                 workspace / ".agent", workspace,  # 保存在 workspace/.agent/session 中
                 model_selector=config.model_selector, title=workspace.name,
             ),
-            tools=ExperimentToolExecutor(workspace),
+            tools=ExperimentToolExecutor(workspace, exploration_ratio=exploration_ratio),
         )
         try:
             agent.agent_loop(message)
@@ -93,6 +93,10 @@ def main() -> int:
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("task_root", type=Path, help="Parent directory of the task workspaces")
     parser.add_argument("--max-trials", type=int, required=True, help="Trial budget per task")
+    parser.add_argument(
+        "--exploration-ratio", type=float, default=DEFAULT_EXPLORATION_RATIO,
+        help="Fraction of trials reserved for distinct non-baseline detectors (default: %(default)s)",
+    )
     parser.add_argument("--primary-metric", default="VUS-PR")
     parser.add_argument("--model", help="Provider/model selector from the project model configuration")
     args = parser.parse_args()
@@ -102,6 +106,8 @@ def main() -> int:
         parser.error(f"Expected a directory of tasks: {task_root}")
     if args.max_trials < 1 or not args.primary_metric.strip():
         parser.error("Provide a positive trial budget and a primary metric.")
+    if not 0 <= args.exploration_ratio <= 1:
+        parser.error("--exploration-ratio must be between 0 and 1.")
 
     workspaces = sorted(
         path for path in task_root.iterdir() if not path.name.startswith(".") and path.is_dir()
@@ -116,7 +122,7 @@ def main() -> int:
         try:
             status, detail = run_task(
                 workspace, max_trials=args.max_trials,
-                primary_metric=args.primary_metric, model=args.model,
+                primary_metric=args.primary_metric, model=args.model, exploration_ratio=args.exploration_ratio,
             )
         except Exception as exc:
             # 出错视为 incomplete

@@ -8,6 +8,8 @@ import fcntl
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
+from math import ceil
 from pathlib import Path
 from shutil import rmtree
 from typing import Any, TextIO
@@ -18,6 +20,7 @@ from .bash import run_bash
 
 
 BASELINE_DETECTORS = ("SubLOF", "SubOCSVM", "SubPCA", "IForest", "HBOS")
+DEFAULT_EXPLORATION_RATIO = 0.4
 
 
 TASK_INIT_TOOL = {
@@ -79,7 +82,7 @@ LIST_COMPONENTS_TOOL = {
 RUN_TRIAL_TOOL = {
     "type": "function",
     "name": "run_trial",
-    "description": "Train and evaluate a candidate pipeline. Successful evaluations use one trial.",
+    "description": "Train and evaluate a candidate pipeline. During exploration, choose a detector outside the baselines and successful trial history. During exploitation, any detector is eligible.",
     "strict": False,
     "parameters": {
         "type": "object",
@@ -196,6 +199,8 @@ class TaskState:
         self.data = self.task["data"]
         self.primary_metric: str = self.task["primary_metric"]
 
+        self.exploration_trials = self.task["exploration_trials"]
+
     @classmethod
     def create(cls, task_dir: Path, task: dict[str, Any]) -> "TaskState":
         """Create a task directory and save the agreed settings once."""
@@ -233,6 +238,13 @@ class TaskState:
         return len(self.history)
 
     @property
+    def stage(self) -> str:
+        """Search stage after the latest successful evaluation."""
+        if self.recorded_trials < self.task.get("exploration_trials", 0):
+            return "exploration"
+        return "exploitation"
+
+    @property
     def best_experiment(self) -> dict[str, Any] | None:
         return max(
             self.history, key=lambda trial: trial["metrics"][self.primary_metric], default=None
@@ -250,6 +262,23 @@ class TaskState:
             max_trials = self.task["max_trials"]
             if trial_number > max_trials:
                 raise ValueError(f"Trial budget reached ({max_trials}/{max_trials}).")
+
+            if len(history) < self.exploration_trials:
+                baselines = json.loads(self.baselines_path.read_text(encoding="utf-8"))
+                used = set(baselines)
+                used.update(record["spec"]["estimator"][-1]["class"] for record in history)
+                detector = spec["estimator"][-1]["class"]
+                if detector in used:
+                    raise ValueError(
+                        f"Current stage: exploration.\n"
+                        f"Exploration gate rejected detector '{detector}' "
+                        f"because this detector has already been explored.\n"
+                        f"Exploration progress: {len(history)}/{self.exploration_trials} "
+                        f"successful trials completed.\n"
+                        f"Covered detectors: {', '.join(sorted(used))}.\n"
+                        "This candidate was not run and did not consume trial budget.\n"
+                        "Choose a detector that is not covered and submit the trial again."
+                    )
 
             number = trial_number
             experiment_dir = self.experiments_dir / f"exp-{number:03d}"
@@ -371,8 +400,13 @@ class TaskState:
 class ExperimentToolExecutor(ToolExecutor):
     """Bind the shared tools and experiment tools to a single task."""
 
-    def __init__(self, workspace: Path, *, timeout: int = 600) -> None:
+    def __init__(
+        self, workspace: Path, *, timeout: int = 600, exploration_ratio: float = DEFAULT_EXPLORATION_RATIO
+    ) -> None:
         super().__init__(workspace, timeout=timeout)
+        if not 0 <= exploration_ratio <= 1:
+            raise ValueError("exploration_ratio must be between 0 and 1.")
+        self.exploration_ratio = exploration_ratio
         self.timeout = timeout
         self.task_dir = self.workspace / ".evotsad"
         self.task_state: TaskState | None = None  # 一个实验执行器必须绑定一个 task_state
@@ -438,11 +472,20 @@ class ExperimentToolExecutor(ToolExecutor):
         metric = "VUS-PR" if primary_metric is None else primary_metric.strip()
         if not metric:
             raise ValueError("task.primary_metric must name the selection metric.")
-        
+
+        exploration_trials = ceil(max_trials * Decimal(str(self.exploration_ratio)))
+
+        # 排除 baseline detectors 后，探索预算不能大于剩余 detectors 数量
+        if exploration_trials:
+            catalog = self.list_components(kind="detectors")
+            available = {item["class"] for item in catalog["components"]}
+            exploration_trials = min(exploration_trials, len(available.difference(BASELINE_DETECTORS)))
+
         task = {
             "objective": objective.strip(),
             "data": paths,
             "max_trials": max_trials,
+            "exploration_trials": exploration_trials,
             "primary_metric": metric,
             "metrics": {metric: {}},
             "seed": 2026 if seed is None else seed,
@@ -462,6 +505,23 @@ class ExperimentToolExecutor(ToolExecutor):
             encoding="utf-8",
         )
         self.task_state = state
+
+        covered_detectors = sorted(baselines)
+
+        if state.stage == "exploration":
+            stage_message = (
+                "Current stage: exploration.\n"
+                f"Exploration progress: 0/{state.exploration_trials}\n"
+                f"Covered detectors: {', '.join(covered_detectors)}.\n"
+                "Baseline evaluations are outside the trial budget.\n"
+                "Choose a detector that is not covered for the next trial."
+            )
+        else:
+            stage_message = (
+                "Current stage: exploitation.\n"
+                "Any detector is eligible for the next trial."
+            )
+
         return {
             "status": (
                 f"Task initialized. Automatically evaluated {len(baselines)} baseline detectors "
@@ -473,6 +533,7 @@ class ExperimentToolExecutor(ToolExecutor):
             "history_path": str(state.history_path),
             "experiments_dir": str(state.experiments_dir),
             "task": state.task,
+            "stage_message": stage_message,
             "baselines": baselines,
         }
 
@@ -535,6 +596,29 @@ class ExperimentToolExecutor(ToolExecutor):
             record = state.record_trial(trial, reason=reason, metrics=metrics)  # 预算 - 1
 
         best = state.best_experiment or record
+
+        completed = state.recorded_trials
+        stage = state.stage
+        detector = pipeline[-1]["class"]
+
+        if stage == "exploration":
+            exploration_remaining = state.exploration_trials - completed
+            stage_message = (
+                "Current stage: exploration.\n"
+                f"Exploration progress: {completed}/{state.exploration_trials} "
+                "successful trials completed.\n"
+                f"Detector '{detector}' is now covered.\n"
+                f"{exploration_remaining} exploration trials remaining.\n"
+                "Choose a detector that is not covered by the baselines or successful trial history in next trial."
+            )
+        else:
+            stage_message = (
+                "Current stage: exploitation.\n"
+                f"Trial progress: {completed}/{state.task['max_trials']} "
+                "successful trials completed.\n"
+                "Any detector is eligible. Use the history to refine promising candidates."
+            )
+
         return {
             "status": "completed",
             "trial_number": trial.trial_number,
@@ -542,13 +626,15 @@ class ExperimentToolExecutor(ToolExecutor):
             "experiment_dir": str(trial.experiment_dir),
             "spec_path": str(trial.spec_path),
             "metrics": metrics,
-            "progress": f"{record['trial_number']:02d}/{state.task['max_trials']}",
+            "progress": f"{completed:02d}/{state.task['max_trials']}",
+            "stage": stage,
+            "stage_message": stage_message,
             "best_experiment": {
                 "trial_number": best["trial_number"],
                 "experiment_id": best["experiment_id"],
                 "experiment_dir": best["experiment_dir"],
                 "spec_path": best["spec_path"],
-                "metrics": best["metrics"]
+                "metrics": best["metrics"],
             },
         }
 

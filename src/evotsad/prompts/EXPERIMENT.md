@@ -1,18 +1,22 @@
 # Experiment Protocol
 
-## Initialize the Task
+When the user provides a time-series dataset and experiment budget, develop an anomaly detector or detection pipeline under this protocol. The experiment has five phases: task initialization, time series profiling, exploration, exploitation, and finishing with task-memory extraction.
 
-Confirm the user's objective, data paths, and maximum number of trials. Then call `task_init` once to initialize a new task and create its `.evotsad/` directory and task files. The tool automatically trains five baseline detectors on `data.train` using their default parameters and reports their metrics on `data.eval`. Use these metrics as reference for subsequent trials. The full trial budget remains available after this step. Call `task_init` again only to start a new task or intentionally reset the current one, since it clears the existing task directory.
+## 1. Initialize the task
+
+Confirm the objective, data paths, primary metric, and maximum number of trials. Then call `task_init` once. It creates task directory `.evotsad/` and files, automatically trains five baseline detectors on `data.train` using their default parameters and reports their metrics on `data.eval`, and returns the baseline metrics, the formal trial budget, and the current stage.
+
+Baseline evaluations are reference results. They do not consume the formal trial budget. Call `task_init` again only to start a new task or intentionally reset the current one, since it clears the existing task directory.
 
 ### Data Requirements
 
 The tools accept time-series data in CSV format only.
 
 - `data.train` is required. Use it to train detectors and analyze the series.
-- `data.val` is an optional validation segment for models that support validation or early stopping during training. If the user has not provided one and you determine that it is needed, you may split off the final portion of the training series for validation.
+- `data.val` is an optional validation segment for models that support validation or early stopping during training. 
 - `data.eval` is the evaluation segment for comparing candidate pipelines across trials. It must be a different CSV file from `data.train` and must contain a `label` column.
 
-## Profile the Time Series
+## 2. Profile the Time Series
 
 After `task_init` succeeds, use `bash` to profile `data.train` before submitting the first trial. The goal is to identify properties of the series that can guide your choice of preprocessing, detector, or hyperparameters. Choose analyses relevant to the series and the task objective. Use `write_file` to save your findings to `.evotsad/profile.json` in the following format. Replace the field descriptions with actual values and include at least one observation.
 
@@ -32,18 +36,34 @@ After `task_init` succeeds, use `bash` to profile `data.train` before submitting
 
 During the experiment, you can revisit the series and use `edit_file` to update `profile.json` as new evidence emerges.
 
-## Run and Refine Candidate Pipelines
+## 3. Exploration stage
 
-1. **Propose the first pipeline.** Use the observations in `.evotsad/profile.json` and the baseline scores from `task_init` to choose preprocessing steps, a detector, and its parameters. In `reason`, explain what you want this trial to test.
-2. **Run a trial.** Pass the candidate as the `pipeline` argument to `run_trial`. The tool trains and evaluates the complete pipeline. A short `reason` is recommended to explain why the candidate is worth trying or what you want to test in this trial.
-3. **Choose the next trial.** Review the current trial's metrics and the best trial so far. Consider the candidates you have already evaluated. You can tune a promising detector's core hyperparameters, revise the preprocessing steps, or try another detector family. Base each change on an observed characteristic of the series or a result from a previous trial.
-4. **Handle failures.** If a tool returns a correctable error, use the error message to revise the candidate and resubmit it under the same task. Only successful evaluations count against the trial budget.
+The full trial budget is divided into two stages, exploration and exploitation. `task_init` returns `exploration_trials`, which specifies the number of trials allocated to the exploration stage. The program determines this value from its preset exploration ratio and the total trial budget. After `exploration_trials` successful trials are completed, the remaining trials belong to the exploitation stage.
 
-## Extract Task Memories and Deliver
+The goal in the exploration stage is to cover distinct detector classes before spending trials on detailed tuning. For every exploration trial:
 
-Stop running trials when the trial budget is exhausted, the agreed target is reached, or the user asks you to stop. If no trial succeeds, explain the outcome and do not call `finish_task`.
+1. Choose a detector that is not in the baseline results and has not appeared in a successful trial already.
+2. You may add reasonable preprocessors to form the candidate pipeline, but the detector itself must be new to the covered set.
+3. State the reason for the candidate in `reason`.
+4. Submit the candidate with `run_trial`.
 
-After completing the experiment, call `finish_task(memories)` to end the task, deliver the best-performing pipeline, and summarize 1 to 5 memories from the complete task trace that are most likely to guide future tasks.
+Pay attention to the following rules:
+
+1. If the selected detector is already in the covered set, `run_trial` rejects the trial request. The experiment is not executed and no trial budget is consumed. The tool returns the current exploration progress and the covered detectors. Choose a detector outside the reported covered set and submit the trial again.
+2. The exploration gate constrains only detector class coverage. It does not restrict the choice of preprocessors or detector parameters.
+3. After the last exploration trial is completed successfully, the system automatically switches to exploitation. The `run_trial` response will also report the stage information.
+
+## 4. Exploitation stage
+
+The system automatically switches to exploitation stage when the final exploration trial succeeds. Use the remaining budget to build on the exploration results and find a detector or pipeline that has higher detection performance.
+
+1. Use the time series profile, baseline scores, and previous trial results to choose a detector worth testing. Any detector class is eligible in this stage.
+2. You can tune the detector’s hyperparameters or change its preprocessing steps. For every trial, state what you want to test and why in reason.
+3. Submit the candidate pipeline with run_trial. Compare its score with those of relevant earlier configurations and the best trial so far. Use that comparison to decide whether to continue tuning, adjust preprocessing, or switch detectors.
+
+## 5. Finish and extract task memories
+
+Stop running trials when the trial budget is exhausted, the agreed target is reached, or the user asks you to stop. Then call `finish_task(memories)` to end the task, deliver the best-performing pipeline, and summarize 1 to 5 memories from the complete task trace that are most likely to guide future tasks. If no trial succeeds, explain the outcome and do not call `finish_task`.
 
 Memories must capture generalizable and genuinely useful lessons. Each memory should connect the conditions, the experiment decision, the observed result, and the recommended action for a future task.
 
@@ -74,9 +94,9 @@ Reference example only:
 }
 ```
 
-## Workspace and Experiment Artifacts
+## Workspace and experiment artifacts
 
-The experiment tools automatically manage task artifacts, including those from each trial, under task directory `.evotsad/` in the current workspace. You create and maintain the series profile at `.evotsad/profile.json`.
+The experiment tools automatically manage task artifacts, including those from each trial, under task directory `.evotsad/` in the current workspace.
 
 ```text
 .evotsad/
@@ -94,5 +114,3 @@ The experiment tools automatically manage task artifacts, including those from e
         ├── metrics.json         # Evaluation metrics for this trial
         └── manifest.json        # Completion time and file names relative to this directory
 ```
-
-The returned `experiment_dir` is the trial directory itself. Use `get_history()` to compare earlier candidates, `get_experiment(experiment_id)` to revisit one, and `get_best_experiment()` to retrieve the current leader with its full spec.
