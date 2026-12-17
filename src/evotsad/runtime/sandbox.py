@@ -1,6 +1,8 @@
 """Build a macOS filesystem sandbox for command execution."""
 
 import json
+import os
+import sys
 from pathlib import Path
 
 
@@ -32,6 +34,7 @@ class MacOSSandbox:
     def wrap(self, command: str) -> list[str]:
         """Run commands with caches and temporary files inside the workspace."""
         cache_dir = self.workspace / ".sandbox"
+        python_bin = Path(sys.executable).parent
         prepare = (
             '/bin/mkdir -p "$TMPDIR" "$MPLCONFIGDIR" '
             '"$NUMBA_CACHE_DIR" "$XDG_CACHE_HOME" || exit\n'
@@ -41,6 +44,7 @@ class MacOSSandbox:
             "-p",
             self.profile,
             "/usr/bin/env",
+            f"PATH={python_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             f"TMPDIR={cache_dir / 'tmp'}",
             f"MPLCONFIGDIR={cache_dir / 'matplotlib'}",
             f"NUMBA_CACHE_DIR={cache_dir / 'numba'}",

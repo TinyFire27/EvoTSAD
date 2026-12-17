@@ -13,13 +13,21 @@ from math import ceil
 from pathlib import Path
 from shutil import rmtree
 from typing import Any, TextIO
+import pandas as pd
 
+from ..runtime.bootstrap import COMPONENT_DIRS
 from ..runtime.errors import HarnessExecutionError
+from ._profile import summarize_series, save_profile_plots
 from . import ToolExecutor, function_tool
 from .bash import run_bash
 
 
 BASELINE_DETECTORS = ("SubLOF", "SubOCSVM", "SubPCA", "IForest", "HBOS")
+EXCLUDED_DETECTORS = {"COPOD", "ECOD", "MCD", "KNN", "CBLOF", "OCSVM"}
+DEEP_DETECTORS = {
+    "AnomalyTransformer", "BeatGAN", "COUTA", "DAGMM", "Donut", "FCVAE", "FITS",
+    "KANAD", "LSTMAD", "ModernTCN", "OmniAnomaly", "TimesNet", "TranAD", "USAD",
+}
 DEFAULT_EXPLORATION_RATIO = 0.4
 
 
@@ -63,21 +71,15 @@ TASK_INIT_TOOL = {
     },
 }
 
-LIST_COMPONENTS_TOOL = {
-    "type": "function",
-    "name": "list_components",
-    "description": "List available components or inspect one component's parameters.",
-    "strict": False,
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "kind": {"type": "string", "enum": ["detectors", "preprocessors"]},
-            "name": {"type": "string", "description": "Exact class name, if known."},
-        },
-        "required": ["kind"],
-        "additionalProperties": False,
-    },
-}
+QUERY_KNOWLEDGE_BASE_TOOL = function_tool(
+    "query_knowledge_base",
+    "Retrieve the detailed documentation and hyperparameters for a detector or preprocessor.",
+    name="Exact component name from the knowledge base catalog.",
+)
+PROFILE_SERIES_TOOL = function_tool(
+    "profile_series",
+    "Return the active task's series and anomaly features. Save the JSON profile and two plots under .evotsad/profiling/.",
+)
 
 RUN_TRIAL_TOOL = {
     "type": "function",
@@ -189,7 +191,8 @@ class TaskState:
         self.task_dir = task_dir.expanduser().resolve()
         self.task_path = self.task_dir / "task.json"
         self.baselines_path = self.task_dir / "baselines.json"
-        self.profile_path = self.task_dir / "profile.json"
+        self.profiling_dir = self.task_dir / "profiling"
+        self.profile_path = self.profiling_dir / "series_profiling.json"
         self.history_path = self.task_dir / "history.jsonl"
         self.result_path = self.task_dir / "result.json"
         self.memories_path = self.task_dir / "memories.json"
@@ -411,11 +414,12 @@ class ExperimentToolExecutor(ToolExecutor):
         self.task_dir = self.workspace / ".evotsad"
         self.task_state: TaskState | None = None  # 一个实验执行器必须绑定一个 task_state
         self.schemas = [
-            *self.schemas, TASK_INIT_TOOL, LIST_COMPONENTS_TOOL, RUN_TRIAL_TOOL,
+            *self.schemas, TASK_INIT_TOOL, QUERY_KNOWLEDGE_BASE_TOOL, PROFILE_SERIES_TOOL, RUN_TRIAL_TOOL,
             GET_HISTORY_TOOL, GET_EXPERIMENT_TOOL, GET_BEST_EXPERIMENT_TOOL, FINISH_TASK_TOOL,
         ]
         self._handlers["task_init"] = self.task_init
-        self._handlers["list_components"] = self.list_components
+        self._handlers["query_knowledge_base"] = self.query_knowledge_base
+        self._handlers["profile_series"] = self.profile_series
         self._handlers["run_trial"] = self.run_trial
         self._handlers["get_history"] = self.get_history
         self._handlers["get_experiment"] = self.get_experiment
@@ -477,9 +481,9 @@ class ExperimentToolExecutor(ToolExecutor):
 
         # 排除 baseline detectors 后，探索预算不能大于剩余 detectors 数量
         if exploration_trials:
-            catalog = self.list_components(kind="detectors")
-            available = {item["class"] for item in catalog["components"]}
-            exploration_trials = min(exploration_trials, len(available.difference(BASELINE_DETECTORS)))
+            detectors = {path.stem for path in COMPONENT_DIRS["detectors"].glob("*.md")}
+            available = detectors.difference(BASELINE_DETECTORS, EXCLUDED_DETECTORS)
+            exploration_trials = min(exploration_trials, len(available))
 
         task = {
             "objective": objective.strip(),
@@ -537,6 +541,43 @@ class ExperimentToolExecutor(ToolExecutor):
             "baselines": baselines,
         }
 
+    def profile_series(self) -> dict[str, Any]:
+        """Profile the active task and save machine-readable and visual artifacts."""
+        state = self.task_state
+        if state is None:
+            raise ValueError("No active task. Call task_init before profiling the series.")
+
+        train = pd.read_csv(state.data["train"], usecols=["value"], skip_blank_lines=False)
+        evaluation = pd.read_csv(state.data["eval"], usecols=["value", "label"], skip_blank_lines=False)
+        train_values = train["value"].to_numpy(dtype=float)
+        eval_values = evaluation["value"].to_numpy(dtype=float)
+        eval_labels = evaluation["label"].to_numpy()
+        val_values = None
+        if state.data.get("val"):
+            val = pd.read_csv(state.data["val"], usecols=["value"], skip_blank_lines=False)
+            val_values = val["value"].to_numpy(dtype=float)
+
+        profile = summarize_series(train_values, eval_labels)
+        state.profiling_dir.mkdir(exist_ok=True)
+        paths = save_profile_plots(
+            train_values,
+            eval_values,
+            eval_labels,
+            state.profiling_dir,
+            val_values=val_values,
+        )
+        state.profile_path.write_text(
+            json.dumps(profile, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        return {
+            "status": "completed",
+            "profile": profile,
+            "profile_path": str(state.profile_path),
+            "overview_plot": str(paths["overview"]),
+            "anomaly_plot": str(paths["anomaly_segments"]),
+        }
+
     def _baselines(self, state: TaskState) -> dict:
         """Keep reference scores only; a detector failure is reported by name."""
         results = {}
@@ -556,29 +597,24 @@ class ExperimentToolExecutor(ToolExecutor):
                     results[name] = {"params": "default","metrics": result["metrics"], "error": None}
         return results
 
-    def list_components(self, *, kind: str, name: str | None = None) -> dict:
-        """Discover available detector and preprocessor classes."""
-        categories = {"detectors": "algorithms", "preprocessors": "preprocessors"}
-        if kind not in categories:
-            raise ValueError("kind must be detectors or preprocessors.")
-        args = ["ls", categories[kind], "--task", "anomaly_detection"]
-        if name is not None:
-            args.extend(["--name", name])
-        result = self._libraryts(*args)
-        if isinstance(result, list):
-            return {
-                "status": f"Successfully listed {len(result)} {kind}.",
-                "components": result,
-            }
-        return {"status": f"Successfully retrieved details for {name}.", **result}
+    def query_knowledge_base(self, *, name: str) -> dict:
+        """Return the Markdown body for a component in the catalog."""
+        for directory in COMPONENT_DIRS.values():
+            for path in directory.glob("*.md"):
+                if path.stem == name:
+                    _, _, body = path.read_text(encoding="utf-8").split("---\n", 2)
+                    return {"name": name, "content": body.strip()}
+        raise ValueError(f"Unknown component '{name}'. Use an exact name from the knowledge base catalog.")
 
     def run_trial(self, *, pipeline: list[dict], reason: str = "") -> dict:
         """Evaluate a candidate pipeline using the initialized task settings."""
         state = self.task_state
         if state is None:
             raise ValueError("No active task. Call task_init before running a trial.")
+
         if not isinstance(pipeline, list) or not pipeline:
             raise ValueError("pipeline must be a non-empty list of steps.")
+
         for step in pipeline:
             name = step.get("class") if isinstance(step, dict) else None
             if not isinstance(name, str) or not name.strip():
@@ -587,6 +623,15 @@ class ExperimentToolExecutor(ToolExecutor):
             if step.keys() - {"class", "params"} or not isinstance(params, dict):
                 raise ValueError("Pipeline steps accept a class and an optional params object.")
 
+        detector = pipeline[-1]["class"]
+        if detector in EXCLUDED_DETECTORS:
+            raise ValueError(f"Detector '{detector}' is unavailable.")
+
+        # 暂时统一让深度学习检测器使用 MPS。
+        if detector in DEEP_DETECTORS:
+            pipeline[-1].setdefault("params", {})["device"] = "mps"
+
+        # 生成实验 spec
         spec = state.experiment_spec(pipeline)
 
         # with 尝试执行实验，如果失败就清除
@@ -599,7 +644,6 @@ class ExperimentToolExecutor(ToolExecutor):
 
         completed = state.recorded_trials
         stage = state.stage
-        detector = pipeline[-1]["class"]
 
         if stage == "exploration":
             exploration_remaining = state.exploration_trials - completed

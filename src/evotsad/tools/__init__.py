@@ -13,10 +13,10 @@ from .bash import run_bash
 from .files import edit_file, read_file, read_image, write_file
 
 
-def function_tool(name: str, description: str, **properties: str) -> dict:
+def function_tool(tool_name: str, description: str, **properties: str) -> dict:
     return {
         "type": "function",
-        "name": name,
+        "name": tool_name,
         "description": description,
         "strict": True,
         "parameters": {

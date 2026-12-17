@@ -1,6 +1,6 @@
 # Experiment Protocol
 
-When the user provides a time-series dataset and experiment budget, develop an anomaly detector or detection pipeline under this protocol. The experiment has five phases: task initialization, time series profiling, exploration, exploitation, and finishing with task-memory extraction.
+When the user provides a time-series dataset and a trial budget, follow this protocol to develop an anomaly detector or detection pipeline. The five phases of the task are initialization, time series profiling, exploration, exploitation, and final delivery with task memory extraction.
 
 ## 1. Initialize the task
 
@@ -18,33 +18,32 @@ The tools accept time-series data in CSV format only.
 
 ## 2. Profile the Time Series
 
-After `task_init` succeeds, use `bash` to profile `data.train` before submitting the first trial. The goal is to identify properties of the series that can guide your choice of preprocessing, detector, or hyperparameters. Choose analyses relevant to the series and the task objective. Use `write_file` to save your findings to `.evotsad/profile.json` in the following format. Replace the field descriptions with actual values and include at least one observation.
+After `task_init` succeeds and before submitting the first trial, analyze the target time series to understand its normal behavior, how anomalies appear, and any other notable characteristics. Use these findings to guide your subsequent choices of preprocessors, detectors, and hyperparameters.
 
-```json
-{
-  "length": "Integer. Total number of rows in data.train.",
-  "missing_ratio": "Number between 0 and 1. Fraction of rows where value is missing.",
-  "observations": [
-    {
-      "finding": "A property or pattern you observed in the series.",
-      "evidence": "A measurement or specific feature of the data that supports the finding.",
-      "implication": "What the finding suggests about preprocessing, detector choice, or hyperparameters, and why."
-    }
-  ]
-}
-```
+Follow these steps to profile the time series.
 
-During the experiment, you can revisit the series and use `edit_file` to update `profile.json` as new evidence emerges.
+1. Call `profile_series()` to deterministically compute basic statistics for `data.train` and numerical summaries of labeled anomaly events in `data.eval`.
+2. Use `read_image` to inspect both the full series (`overview_plot`) and close-ups of representative anomaly events (`anomaly_plot`). Combine the plots with the numerical features to identify normal patterns and how labeled events deviate from them.
+3. You are encouraged to use `bash` to test your interpretations or explore aspects of the series that remain unclear. Let the available evidence and the task objective guide any further analysis.
+4. Summarize your findings in a semantic profile. Use `edit_file` to add a top-level `semantic_profile` object to `.evotsad/profiling/series_profiling.json`, preserving the existing numerical features.
+
+Include the following three fields in `semantic_profile`.
+
+- `normal_pattern` (string) describes how the series behaves under normal conditions, including trends, periodicity, variability, and other characteristic patterns.
+- `anomaly_pattern` (string) describes how labeled anomaly events differ from normal behavior. If you observe multiple anomaly patterns, describe each one separately within this string.
+- `additional_findings` (array of strings) records other useful findings, one per entry. Use `[]` if there are none.
+
+Ground the semantic profile in observations and analysis. Avoid unsupported inferences. Keep the profile focused on the time series itself and leave experimental decisions, such as detector selection and hyperparameter settings, for later stages.
 
 ## 3. Exploration stage
 
-The full trial budget is divided into two stages, exploration and exploitation. `task_init` returns `exploration_trials`, which specifies the number of trials allocated to the exploration stage. The program determines this value from its preset exploration ratio and the total trial budget. After `exploration_trials` successful trials are completed, the remaining trials belong to the exploitation stage.
+The trial budget is divided between exploration and exploitation. Use `task.exploration_trials` in the `task_init` response to determine how many successful trials are allocated to exploration. The remaining trials are allocated to exploitation.
 
 The goal in the exploration stage is to cover distinct detector classes before spending trials on detailed tuning. For every exploration trial:
 
-1. Choose a detector that is not in the baseline results and has not appeared in a successful trial already.
-2. You may add reasonable preprocessors to form the candidate pipeline, but the detector itself must be new to the covered set.
-3. State the reason for the candidate in `reason`.
+1. Exclude detectors listed in the baseline results or used in previous successful trials. Use the knowledge base catalog to compare how the remaining detectors model the series and score anomalies. Choose one based on the task objective, time series profile, baseline scores, and results so far.
+2. Use `query_knowledge_base` to review the selected detector's mechanism, recommended preprocessing, and hyperparameters. Consult the documentation for any preprocessors you select and configure the candidate pipeline.
+3. In `reason`, explain why you chose this candidate and what you want to test.
 4. Submit the candidate with `run_trial`.
 
 Pay attention to the following rules:
@@ -57,9 +56,9 @@ Pay attention to the following rules:
 
 The system automatically switches to exploitation stage when the final exploration trial succeeds. Use the remaining budget to build on the exploration results and find a detector or pipeline that has higher detection performance.
 
-1. Use the time series profile, baseline scores, and previous trial results to choose a detector worth testing. Any detector class is eligible in this stage.
-2. You can tune the detector’s hyperparameters or change its preprocessing steps. For every trial, state what you want to test and why in reason.
-3. Submit the candidate pipeline with run_trial. Compare its score with those of relevant earlier configurations and the best trial so far. Use that comparison to decide whether to continue tuning, adjust preprocessing, or switch detectors.
+1. Use the time series profile, baseline scores, and previous trial results to decide whether to tune hyperparameters, adjust preprocessing, or switch detectors. Any detector class is eligible in this stage.
+2. Consult the component documentation from `query_knowledge_base` to identify which settings control the behavior you want to change. In `reason`, explain what you want to test and why.
+3. Submit the candidate pipeline with `run_trial`. Compare its score with those of relevant earlier configurations and the best trial so far. Use that comparison to decide what to try next.
 
 ## 5. Finish and extract task memories
 
@@ -102,7 +101,10 @@ The experiment tools automatically manage task artifacts, including those from e
 .evotsad/
 ├── task.json                    # Configuration shared by all trials
 ├── baselines.json               # Default-parameter baseline scores and any errors, written by task_init
-├── profile.json                 # Training-series profile created and updated by the agent
+├── profiling/
+│   ├── series_profiling.json    # Numerical features and the agent's semantic profile
+│   ├── series_overview.png      # Full series with split boundaries and labeled events
+│   └── anomaly_segments.png     # Up to three windows with all labeled anomalies in red
 ├── history.jsonl                # Rationale, metrics, and artifact paths for each successful trial
 ├── result.json                  # Best pipeline ID, pipeline, metrics, and model path
 ├── memories.json                # 1 to 5 structured memories extracted from the task

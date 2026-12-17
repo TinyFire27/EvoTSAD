@@ -81,7 +81,6 @@ def run_task(
             raise ValueError("The agent ended the session without delivering .evotsad/result.json.")
         status = "completed"
 
-    # 交付检查
     result = json.loads(result_path.read_text(encoding="utf-8"))
     metric = primary_metric
     score = result["metrics"][metric]
